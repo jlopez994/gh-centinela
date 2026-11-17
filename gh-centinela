@@ -1,0 +1,29 @@
+#!/bin/sh
+# Espera a que centinela acabe con un PR (automática y Claude) y saca lo que ha dicho.
+# Uso: gh centinela <número> [owner/repo]. Sin repo, el del directorio actual.
+# Sale con 0 solo si el check acabó sin problemas.
+set -eu
+n=${1:?uso: gh centinela <número> [owner/repo]}
+repo=${2:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}
+read -r sha estado_pr <<FIN
+$(gh pr view "$n" -R "$repo" --json headRefOid,state -q '"\(.headRefOid) \(.state)"')
+FIN
+[ "$estado_pr" = OPEN ] || { echo "El PR $n está $estado_pr: centinela ya no lo revisa." >&2; exit 1; }
+check() {
+  gh api "repos/$repo/commits/$sha/check-runs?check_name=centinela%20%2F%20PR" \
+    -q ".check_runs | sort_by(.started_at) | last | select(.) | $1" 2>/dev/null || true
+}
+conclusion=""
+for _ in $(seq 102); do  # 17 min: la espera tras un push (60 s), Semgrep (300 s), Claude (600 s) y margen
+  conclusion=$(check '.conclusion // empty')
+  [ -n "$conclusion" ] && break
+  sleep 10
+done
+echo "== check centinela / PR en ${sha%"${sha#???????}"}: ${conclusion:-no ha llegado (¿centinela caído?)}"
+check '"\(.output.title): \(.output.summary)"'
+echo "== revisión de Claude"
+gh api --paginate "repos/$repo/pulls/$n/reviews" \
+  -q '.[] | select(.user.login == "rufus-centinela[bot]") | "[\(.commit_id[0:7])] \(.body)"'
+gh api --paginate "repos/$repo/pulls/$n/comments" \
+  -q '.[] | select(.user.login == "rufus-centinela[bot]") | "\(.path):\(.line // .original_line) \(.body)"'
+[ "$conclusion" = success ]
