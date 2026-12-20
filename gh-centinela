@@ -1,29 +1,74 @@
 #!/bin/sh
-# Espera a que centinela acabe con un PR (automática y Claude) y saca lo que ha dicho.
+# Espera a que centinela acabe con el último commit de un PR (automática y Claude) y saca lo que ha dicho de él.
 # Uso: gh centinela <número> [owner/repo]. Sin repo, el del directorio actual.
 # Sale con 0 solo si el check acabó sin problemas.
 set -eu
 n=${1:?uso: gh centinela <número> [owner/repo]}
 repo=${2:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}
-read -r sha estado_pr <<FIN
-$(gh pr view "$n" -R "$repo" --json headRefOid,state -q '"\(.headRefOid) \(.state)"')
+bot="rufus-centinela[bot]"
+
+cabeza() {
+  gh pr view "$n" -R "$repo" --json headRefOid,headRefName,state -q '"\(.headRefOid) \(.headRefName) \(.state)"'
+}
+read -r sha rama estado_pr <<FIN
+$(cabeza)
 FIN
 [ "$estado_pr" = OPEN ] || { echo "El PR $n está $estado_pr: centinela ya no lo revisa." >&2; exit 1; }
+
+# Tras un push, GitHub tarda unos segundos en mover la cabeza del PR: sin esto saldría el check del commit anterior.
+empujado=""
+if [ "$(git branch --show-current 2>/dev/null)" = "$rama" ] \
+  && { [ -z "${2:-}" ] || [ "$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null)" = "$repo" ]; }; then
+  empujado=$(git rev-parse -q --verify '@{push}' 2>/dev/null || git rev-parse -q --verify '@{upstream}' 2>/dev/null || true)
+fi
+
 check() {
   gh api "repos/$repo/commits/$sha/check-runs?check_name=centinela%20%2F%20PR" \
     -q ".check_runs | sort_by(.started_at) | last | select(.) | $1" 2>/dev/null || true
 }
 conclusion=""
-for _ in $(seq 102); do  # 17 min: la espera tras un push (60 s), Semgrep (300 s), Claude (600 s) y margen
+i=0
+while [ "$i" -lt 102 ]; do  # 17 min: la espera tras un push (60 s), Semgrep (300 s), Claude (600 s) y margen
+  i=$((i + 1))
+  # Cada vuelta: si llega otro push mientras se espera, cuenta el nuevo.
+  read -r sha rama estado_pr <<FIN
+$(cabeza)
+FIN
+  [ "$estado_pr" = OPEN ] || { echo "El PR $n está $estado_pr: centinela ya no lo revisa." >&2; exit 1; }
+  # Un minuto como mucho: si la rama local va por detrás de GitHub, manda la cabeza de GitHub.
+  if [ -n "$empujado" ] && [ "$sha" != "$empujado" ] && [ "$i" -le 6 ]; then
+    sleep 10
+    continue
+  fi
   conclusion=$(check '.conclusion // empty')
   [ -n "$conclusion" ] && break
   sleep 10
 done
-echo "== check centinela / PR en ${sha%"${sha#???????}"}: ${conclusion:-no ha llegado (¿centinela caído?)}"
+corto=${sha%"${sha#???????}"}
+echo "== check centinela / PR en $corto: ${conclusion:-no ha llegado (¿centinela caído?)}"
 check '"\(.output.title): \(.output.summary)"'
-echo "== revisión de Claude"
-gh api --paginate "repos/$repo/pulls/$n/reviews" \
-  -q '.[] | select(.user.login == "rufus-centinela[bot]") | "[\(.commit_id[0:7])] \(.body)"'
-gh api --paginate "repos/$repo/pulls/$n/comments" \
-  -q '.[] | select(.user.login == "rufus-centinela[bot]") | "\(.path):\(.line // .original_line) \(.body)"'
+
+revision() {
+  echo "$2"
+  gh api "repos/$repo/pulls/$n/reviews/$1" -q .body
+  # Una línea null es un comentario que ya no casa con el diff: su código cambió después.
+  gh api --paginate "repos/$repo/pulls/$n/comments" -q ".[] | select(.pull_request_review_id == $1)
+    | \"\(.path):\(.line // \"\(.original_line) (ya no está en el diff)\") \(.body)\""
+}
+ids() {
+  gh api --paginate "repos/$repo/pulls/$n/reviews" -q ".[] | select(.user.login == \"$bot\"$1) | .id"
+}
+# Solo la de este commit: las anteriores hablan de código que puede estar ya corregido.
+rev=$(ids " and .commit_id == \"$sha\"" | tail -n 1)
+if [ -n "$rev" ]; then
+  revision "$rev" "== revisión de Claude de $corto"
+else
+  echo "== Claude no ha publicado revisión de $corto (el check dice por qué)"
+  # Neutral sin revisión nueva: lo crítico o alto pendiente es el de la última.
+  anterior=$(ids "" | tail -n 1)
+  if [ "$conclusion" = neutral ] && [ -n "$anterior" ]; then
+    de=$(gh api "repos/$repo/pulls/$n/reviews/$anterior" -q '.commit_id[0:7]')
+    revision "$anterior" "== la última, de $de (commit anterior): lo crítico o alto que siga sin corregir"
+  fi
+fi
 [ "$conclusion" = success ]

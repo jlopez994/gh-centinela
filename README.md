@@ -1,7 +1,9 @@
 # gh-centinela
 
 Extensión de `gh` que espera a que centinela (la GitHub App `rufus-centinela`) acabe de revisar un PR y saca lo
-que ha dicho: el check `centinela / PR` y la revisión de Claude con sus comentarios en las líneas.
+que ha dicho del último commit: el check `centinela / PR` y la revisión de Claude de ese commit con sus comentarios en
+las líneas. Las revisiones de commits anteriores no salen: pueden hablar de código ya corregido. Si se lanza justo
+tras un push desde la rama del PR, espera a que GitHub vea ese commit.
 
 ```sh
 gh extension install jlopez994/gh-centinela
