@@ -41,9 +41,10 @@ while [ "$i" -lt 102 ]; do  # 17 min: la espera tras un push (60 s), Semgrep (30
 $leido
 FIN
   [ "$estado_pr" = OPEN ] || { echo "El PR $n está $estado_pr: centinela ya no lo revisa." >&2; exit 1; }
-  # Solo mientras GitHub va por detrás de lo empujado desde aquí, y un minuto como mucho.
+  # Un minuto como mucho, si GitHub da un commit de aquí que no contiene lo empujado: va por detrás, también tras
+  # un push --force. Un commit que no está aquí lo empujó otro: ese manda.
   if [ -n "$empujado" ] && [ "$sha" != "$empujado" ] && [ "$i" -le 6 ] \
-    && git merge-base --is-ancestor "$sha" "$empujado" 2>/dev/null; then
+    && git cat-file -e "$sha^{commit}" 2>/dev/null && ! git merge-base --is-ancestor "$empujado" "$sha" 2>/dev/null; then
     sleep 10
     continue
   fi
