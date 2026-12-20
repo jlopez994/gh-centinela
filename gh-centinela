@@ -10,8 +10,9 @@ bot="rufus-centinela[bot]"
 cabeza() {
   gh pr view "$n" -R "$repo" --json headRefOid,headRefName,state -q '"\(.headRefOid) \(.headRefName) \(.state)"'
 }
+leido=$(cabeza)
 read -r sha rama estado_pr <<FIN
-$(cabeza)
+$leido
 FIN
 [ "$estado_pr" = OPEN ] || { echo "El PR $n está $estado_pr: centinela ya no lo revisa." >&2; exit 1; }
 
@@ -31,16 +32,24 @@ i=0
 while [ "$i" -lt 102 ]; do  # 17 min: la espera tras un push (60 s), Semgrep (300 s), Claude (600 s) y margen
   i=$((i + 1))
   # Cada vuelta: si llega otro push mientras se espera, cuenta el nuevo.
-  read -r sha rama estado_pr <<FIN
-$(cabeza)
-FIN
-  [ "$estado_pr" = OPEN ] || { echo "El PR $n está $estado_pr: centinela ya no lo revisa." >&2; exit 1; }
-  # Un minuto como mucho: si la rama local va por detrás de GitHub, manda la cabeza de GitHub.
-  if [ -n "$empujado" ] && [ "$sha" != "$empujado" ] && [ "$i" -le 6 ]; then
+  # Un fallo pasajero de la API no corta la espera.
+  if ! leido=$(cabeza); then
     sleep 10
     continue
   fi
-  conclusion=$(check '.conclusion // empty')
+  read -r sha rama estado_pr <<FIN
+$leido
+FIN
+  [ "$estado_pr" = OPEN ] || { echo "El PR $n está $estado_pr: centinela ya no lo revisa." >&2; exit 1; }
+  # Un minuto como mucho, y nada si GitHub ya va por delante de lo empujado desde aquí.
+  if [ -n "$empujado" ] && [ "$sha" != "$empujado" ] && [ "$i" -le 6 ] \
+    && ! git merge-base --is-ancestor "$empujado" "$sha" 2>/dev/null; then
+    sleep 10
+    continue
+  fi
+  # «Interrumpido»: centinela se reinició a mitad (un despliegue) y repite el trabajo en otro check; mismo título en
+  # centinela/servidor.py.
+  conclusion=$(check 'if .output.title == "Interrumpido" then empty else .conclusion // empty end')
   [ -n "$conclusion" ] && break
   sleep 10
 done
@@ -59,13 +68,20 @@ ids() {
   gh api --paginate "repos/$repo/pulls/$n/reviews" -q ".[] | select(.user.login == \"$bot\"$1) | .id"
 }
 # Solo la de este commit: las anteriores hablan de código que puede estar ya corregido.
-rev=$(ids " and .commit_id == \"$sha\"" | tail -n 1)
+# Sin tubería: un fallo de la API no puede pasar por «no hay revisión».
+ultimo_id() {
+  todas=$(ids "$1") || { echo "No se pudieron leer las revisiones del PR $n." >&2; exit 1; }
+  id=$(printf '%s\n' "$todas" | tail -n 1)
+}
+ultimo_id " and .commit_id == \"$sha\""
+rev=$id
 if [ -n "$rev" ]; then
   revision "$rev" "== revisión de Claude de $corto"
 else
   echo "== Claude no ha publicado revisión de $corto (el check dice por qué)"
   # Neutral sin revisión nueva: lo crítico o alto pendiente es el de la última.
-  anterior=$(ids "" | tail -n 1)
+  ultimo_id ""
+  anterior=$id
   if [ "$conclusion" = neutral ] && [ -n "$anterior" ]; then
     de=$(gh api "repos/$repo/pulls/$n/reviews/$anterior" -q '.commit_id[0:7]')
     revision "$anterior" "== la última, de $de (commit anterior): lo crítico o alto que siga sin corregir"
