@@ -41,9 +41,9 @@ while [ "$i" -lt 102 ]; do  # 17 min: la espera tras un push (60 s), Semgrep (30
 $leido
 FIN
   [ "$estado_pr" = OPEN ] || { echo "El PR $n está $estado_pr: centinela ya no lo revisa." >&2; exit 1; }
-  # Un minuto como mucho, y nada si GitHub ya va por delante de lo empujado desde aquí.
+  # Solo mientras GitHub va por detrás de lo empujado desde aquí, y un minuto como mucho.
   if [ -n "$empujado" ] && [ "$sha" != "$empujado" ] && [ "$i" -le 6 ] \
-    && ! git merge-base --is-ancestor "$empujado" "$sha" 2>/dev/null; then
+    && git merge-base --is-ancestor "$sha" "$empujado" 2>/dev/null; then
     sleep 10
     continue
   fi
