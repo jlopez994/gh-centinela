@@ -20,7 +20,12 @@ FIN
 empujado=""
 if [ "$(git branch --show-current 2>/dev/null)" = "$rama" ] \
   && { [ -z "${2:-}" ] || [ "$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null)" = "$repo" ]; }; then
-  empujado=$(git rev-parse -q --verify '@{push}' 2>/dev/null || git rev-parse -q --verify '@{upstream}' 2>/dev/null || true)
+  empujado=$(git rev-parse -q --verify '@{push}' 2>/dev/null || true)
+  # El upstream solo si es la rama del PR: con checkout -b x origin/main sería main.
+  arriba=$(git rev-parse --abbrev-ref '@{upstream}' 2>/dev/null || true)
+  if [ -z "$empujado" ] && [ "${arriba#*/}" = "$rama" ]; then
+    empujado=$(git rev-parse -q --verify '@{upstream}' || true)
+  fi
 fi
 
 check() {
