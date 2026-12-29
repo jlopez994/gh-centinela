@@ -1,11 +1,31 @@
 #!/bin/sh
 # Espera a que centinela acabe con el último commit de un PR (automática y Claude) y saca lo que ha dicho de él.
-# Uso: gh centinela <número> [owner/repo]. Sin repo, el del directorio actual.
-# Sale con 0 solo si el check acabó sin problemas.
+# Uso: gh centinela <número> [owner/repo] [--fusionar <sha>]. Sin repo, el del directorio actual.
+# Sale con 0 solo si el check acabó sin problemas; con 3 si hay sugerencias y centinela espera respuesta para fusionar.
+# --fusionar <sha>: que lo fusione con las sugerencias de ese commit sin corregir.
 set -eu
-n=${1:?uso: gh centinela <número> [owner/repo]}
-repo=${2:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}
+uso="uso: gh centinela <número> [owner/repo] [--fusionar <sha>]"
+n=${1:?$uso}
+shift
+repo_dado=""
+confirmado=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --fusionar)
+      confirmado=${2:-}
+      # Siete como poco: con menos, casi cualquier commit valdría.
+      case $confirmado in
+        *[!0-9a-f]* | "" | ? | ?? | ??? | ???? | ????? | ??????) echo "$uso (el commit revisado, 7 cifras o más)" >&2; exit 1 ;;
+      esac
+      shift 2 ;;
+    -*) echo "$uso" >&2; exit 1 ;;
+    *) repo_dado=$1; shift ;;
+  esac
+done
+repo=${repo_dado:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}
 bot="rufus-centinela[bot]"
+# La misma en centinela/eventos.py.
+etiqueta="centinela: fusionar"
 
 cabeza() {
   gh pr view "$n" -R "$repo" --json headRefOid,headRefName,state -q '"\(.headRefOid) \(.headRefName) \(.state)"'
@@ -19,7 +39,7 @@ FIN
 # Tras un push, GitHub tarda unos segundos en mover la cabeza del PR: sin esto saldría el check del commit anterior.
 empujado=""
 if [ "$(git branch --show-current 2>/dev/null)" = "$rama" ] \
-  && { [ -z "${2:-}" ] || [ "$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null)" = "$repo" ]; }; then
+  && { [ -z "$repo_dado" ] || [ "$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null)" = "$repo" ]; }; then
   empujado=$(git rev-parse -q --verify '@{push}' 2>/dev/null || true)
   # El upstream solo si es la rama del PR: con checkout -b x origin/main sería main.
   arriba=$(git rev-parse --abbrev-ref '@{upstream}' 2>/dev/null || true)
@@ -28,11 +48,54 @@ if [ "$(git branch --show-current 2>/dev/null)" = "$rama" ] \
   fi
 fi
 
-check() {
+leer_check() {
   gh api "repos/$repo/commits/$sha/check-runs?check_name=centinela%20%2F%20PR" \
-    -q ".check_runs | sort_by(.started_at) | last | select(.) | $1" 2>/dev/null || true
+    -q ".check_runs | sort_by(.started_at) | last | select(.) | $1"
 }
+check() {
+  # Con un error HTTP, gh saca el cuerpo por la salida normal: no es el check.
+  if salida=$(leer_check "$1" 2>/dev/null); then printf '%s\n' "$salida"; fi
+}
+
+if [ -n "$confirmado" ]; then
+  case $sha in
+    "$confirmado"*) ;;
+    *) echo "El último commit del PR $n es $(printf %.7s "$sha"), no $confirmado: mira antes su revisión." >&2; exit 1 ;;
+  esac
+  titulo=$(leer_check '.output.title // empty') || { echo "No se pudo leer el check de centinela en $confirmado." >&2; exit 1; }
+  # El título lo pone centinela/mensajes.py.
+  case $titulo in
+    "Espera respuesta"*) ;;
+    *) echo "centinela no espera respuesta en $confirmado (${titulo:-sin check}). Mira cómo está con: gh centinela $n${repo_dado:+ $repo_dado}" >&2; exit 1 ;;
+  esac
+  # Si quedó puesta, volver a ponerla no avisaría a centinela.
+  if ! error=$(gh api -X DELETE "repos/$repo/issues/$n/labels/centinela%3A%20fusionar" 2>&1 >/dev/null); then
+    case $error in
+      *"HTTP 404"*) ;;
+      *) echo "No se pudo quitar la etiqueta «$etiqueta» que quedó puesta: $error" >&2; exit 1 ;;
+    esac
+  fi
+  gh api "repos/$repo/issues/$n/labels" -f "labels[]=$etiqueta" >/dev/null
+  i=0
+  while [ "$i" -lt 12 ]; do
+    i=$((i + 1))
+    sleep 5
+    if [ "$(check '.conclusion // empty')" = success ]; then
+      echo "Confirmado: centinela fusiona el PR $n en $confirmado cuando el resto del CI esté en verde."
+      exit 0
+    fi
+  done
+  nueva=$(cabeza || true)
+  if [ -n "$nueva" ] && [ "${nueva%% *}" != "$sha" ]; then
+    echo "Ha llegado otro commit: la confirmación de $confirmado no cuenta. Mira su revisión con: gh centinela $n${repo_dado:+ $repo_dado}" >&2
+    exit 1
+  fi
+  echo "centinela no ha contestado en un minuto: ¿tienes permiso de escritura en $repo? ¿está caído? Si solo va lento, aún puede fusionar el PR." >&2
+  exit 1
+fi
+
 conclusion=""
+titulo=""
 i=0
 while [ "$i" -lt 102 ]; do  # 17 min: la espera tras un push (60 s), Semgrep (300 s), Claude (600 s) y margen
   i=$((i + 1))
@@ -55,7 +118,9 @@ FIN
   fi
   # «Interrumpido»: centinela se reinició a mitad (un despliegue) y repite el trabajo en otro check; mismo título en
   # centinela/servidor.py.
-  conclusion=$(check 'if .output.title == "Interrumpido" then empty else .conclusion // empty end')
+  fin=$(check 'select(.conclusion and .output.title != "Interrumpido") | "\(.conclusion) \(.output.title)"')
+  conclusion=${fin%% *}
+  titulo=${fin#* }
   [ -n "$conclusion" ] && break
   sleep 10
 done
@@ -93,4 +158,9 @@ else
     revision "$anterior" "== la última, de $de (commit anterior): lo crítico o alto que siga sin corregir"
   fi
 fi
+case $titulo in "Espera respuesta"*)
+  echo "== centinela no lo fusiona hasta que contestes a las sugerencias"
+  echo "Corrige las que procedan y haz push, o confirma que se fusiona así: gh centinela $n${repo_dado:+ $repo_dado} --fusionar $corto"
+  exit 3 ;;
+esac
 [ "$conclusion" = success ]
