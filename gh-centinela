@@ -53,7 +53,8 @@ leer_check() {
     -q ".check_runs | sort_by(.started_at) | last | select(.) | $1"
 }
 check() {
-  leer_check "$1" 2>/dev/null || true
+  # Con un error HTTP, gh saca el cuerpo por la salida normal: no es el check.
+  if salida=$(leer_check "$1" 2>/dev/null); then printf '%s\n' "$salida"; fi
 }
 
 if [ -n "$confirmado" ]; then
@@ -65,7 +66,7 @@ if [ -n "$confirmado" ]; then
   # El título lo pone centinela/mensajes.py.
   case $titulo in
     "Espera respuesta"*) ;;
-    *) echo "centinela no espera respuesta en $confirmado (${titulo:-sin check}). Mira cómo está con: gh centinela $n" >&2; exit 1 ;;
+    *) echo "centinela no espera respuesta en $confirmado (${titulo:-sin check}). Mira cómo está con: gh centinela $n${repo_dado:+ $repo_dado}" >&2; exit 1 ;;
   esac
   # Si quedó puesta, volver a ponerla no avisaría a centinela.
   if ! error=$(gh api -X DELETE "repos/$repo/issues/$n/labels/centinela%3A%20fusionar" 2>&1 >/dev/null); then
@@ -86,7 +87,7 @@ if [ -n "$confirmado" ]; then
   done
   nueva=$(cabeza || true)
   if [ -n "$nueva" ] && [ "${nueva%% *}" != "$sha" ]; then
-    echo "Ha llegado otro commit: la confirmación de $confirmado no cuenta. Mira su revisión con: gh centinela $n" >&2
+    echo "Ha llegado otro commit: la confirmación de $confirmado no cuenta. Mira su revisión con: gh centinela $n${repo_dado:+ $repo_dado}" >&2
     exit 1
   fi
   echo "centinela no ha contestado en un minuto: ¿tienes permiso de escritura en $repo? ¿está caído? Si solo va lento, aún puede fusionar el PR." >&2
