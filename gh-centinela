@@ -48,13 +48,12 @@ if [ "$(git branch --show-current 2>/dev/null)" = "$rama" ] \
   fi
 fi
 
-check() {
+leer_check() {
   gh api "repos/$repo/commits/$sha/check-runs?check_name=centinela%20%2F%20PR" \
-    -q ".check_runs | sort_by(.started_at) | last | select(.) | $1" 2>/dev/null || true
+    -q ".check_runs | sort_by(.started_at) | last | select(.) | $1"
 }
-# El título que pone centinela/mensajes.py.
-espera() {
-  [ "$(check 'if (.output.title // "" | startswith("Espera respuesta")) then "si" else "" end')" = si ]
+check() {
+  leer_check "$1" 2>/dev/null || true
 }
 
 if [ -n "$confirmado" ]; then
@@ -62,9 +61,19 @@ if [ -n "$confirmado" ]; then
     "$confirmado"*) ;;
     *) echo "El último commit del PR $n es $(printf %.7s "$sha"), no $confirmado: mira antes su revisión." >&2; exit 1 ;;
   esac
-  espera || { echo "centinela no espera respuesta en $confirmado. Mira cómo está con: gh centinela $n" >&2; exit 1; }
+  titulo=$(leer_check '.output.title // empty') || { echo "No se pudo leer el check de centinela en $confirmado." >&2; exit 1; }
+  # El título lo pone centinela/mensajes.py.
+  case $titulo in
+    "Espera respuesta"*) ;;
+    *) echo "centinela no espera respuesta en $confirmado (${titulo:-sin check}). Mira cómo está con: gh centinela $n" >&2; exit 1 ;;
+  esac
   # Si quedó puesta, volver a ponerla no avisaría a centinela.
-  gh api -X DELETE "repos/$repo/issues/$n/labels/centinela%3A%20fusionar" >/dev/null 2>&1 || true
+  if ! error=$(gh api -X DELETE "repos/$repo/issues/$n/labels/centinela%3A%20fusionar" 2>&1 >/dev/null); then
+    case $error in
+      *"HTTP 404"*) ;;
+      *) echo "No se pudo quitar la etiqueta «$etiqueta» que quedó puesta: $error" >&2; exit 1 ;;
+    esac
+  fi
   gh api "repos/$repo/issues/$n/labels" -f "labels[]=$etiqueta" >/dev/null
   i=0
   while [ "$i" -lt 12 ]; do
@@ -75,11 +84,17 @@ if [ -n "$confirmado" ]; then
       exit 0
     fi
   done
-  echo "centinela no ha aceptado la confirmación en un minuto: ¿tienes permiso de escritura en $repo? ¿está caído?" >&2
+  nueva=$(cabeza || true)
+  if [ -n "$nueva" ] && [ "${nueva%% *}" != "$sha" ]; then
+    echo "Ha llegado otro commit: la confirmación de $confirmado no cuenta. Mira su revisión con: gh centinela $n" >&2
+    exit 1
+  fi
+  echo "centinela no ha contestado en un minuto: ¿tienes permiso de escritura en $repo? ¿está caído? Si solo va lento, aún puede fusionar el PR." >&2
   exit 1
 fi
 
 conclusion=""
+titulo=""
 i=0
 while [ "$i" -lt 102 ]; do  # 17 min: la espera tras un push (60 s), Semgrep (300 s), Claude (600 s) y margen
   i=$((i + 1))
@@ -102,7 +117,9 @@ FIN
   fi
   # «Interrumpido»: centinela se reinició a mitad (un despliegue) y repite el trabajo en otro check; mismo título en
   # centinela/servidor.py.
-  conclusion=$(check 'if .output.title == "Interrumpido" then empty else .conclusion // empty end')
+  fin=$(check 'select(.conclusion and .output.title != "Interrumpido") | "\(.conclusion) \(.output.title)"')
+  conclusion=${fin%% *}
+  titulo=${fin#* }
   [ -n "$conclusion" ] && break
   sleep 10
 done
@@ -140,9 +157,9 @@ else
     revision "$anterior" "== la última, de $de (commit anterior): lo crítico o alto que siga sin corregir"
   fi
 fi
-if espera; then
+case $titulo in "Espera respuesta"*)
   echo "== centinela no lo fusiona hasta que contestes a las sugerencias"
   echo "Corrige las que procedan y haz push, o confirma que se fusiona así: gh centinela $n${repo_dado:+ $repo_dado} --fusionar $corto"
-  exit 3
-fi
+  exit 3 ;;
+esac
 [ "$conclusion" = success ]
