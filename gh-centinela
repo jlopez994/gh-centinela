@@ -28,10 +28,10 @@ bot="rufus-centinela[bot]"
 etiqueta="centinela: fusionar"
 
 cabeza() {
-  gh pr view "$n" -R "$repo" --json headRefOid,headRefName,state -q '"\(.headRefOid) \(.headRefName) \(.state)"'
+  gh pr view "$n" -R "$repo" --json headRefOid,headRefName,state,isDraft -q '"\(.headRefOid) \(.headRefName) \(.state) \(.isDraft)"'
 }
 leido=$(cabeza)
-read -r sha rama estado_pr <<FIN
+read -r sha rama estado_pr borrador <<FIN
 $leido
 FIN
 [ "$estado_pr" = OPEN ] || { echo "El PR $n está $estado_pr: centinela ya no lo revisa." >&2; exit 1; }
@@ -105,7 +105,7 @@ while [ "$i" -lt 102 ]; do  # 17 min: la espera tras un push (60 s), Semgrep (30
     sleep 10
     continue
   fi
-  read -r sha rama estado_pr <<FIN
+  read -r sha rama estado_pr borrador <<FIN
 $leido
 FIN
   [ "$estado_pr" = OPEN ] || { echo "El PR $n está $estado_pr: centinela ya no lo revisa." >&2; exit 1; }
@@ -118,7 +118,11 @@ FIN
   fi
   # «Interrumpido»: centinela se reinició a mitad (un despliegue) y repite el trabajo en otro check; mismo título en
   # centinela/servidor.py.
-  fin=$(check 'select(.conclusion and .output.title != "Interrumpido") | "\(.conclusion) \(.output.title)"')
+  # Al sacarlo de borrador, el check de cuando lo era sigue siendo el último hasta que centinela abre otro; mismo texto en
+  # centinela/trabajo_pr.py.
+  vale=true
+  [ "$borrador" = true ] || vale='((.output.summary // "") | contains("Sin revisión de Claude: es un borrador") | not)'
+  fin=$(check "select(.conclusion and .output.title != \"Interrumpido\" and $vale) | \"\(.conclusion) \(.output.title)\"")
   conclusion=${fin%% *}
   titulo=${fin#* }
   [ -n "$conclusion" ] && break
